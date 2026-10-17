@@ -15,6 +15,13 @@ Version history
 - 2.01 - bugfix tilde key on US keyboard
 - 3.00 - HW UART support on (needs PCB)
 
+## PCB
+![PCB](/docs/PCB_105.jpg)
+
+![PCB1](/docs/PCB_105_built1.jpg)
+
+![PCB2](/docs/PCB_105_built2.jpg)
+
 ## Prototype
 ![wiring diagram](/docs/prototype.png)
 
@@ -22,7 +29,7 @@ The Arduino acts as an converter between TIPC and a modern USB/PS2 keyboard.
 
 No external power supply needed, the 12v provided at the TIPC's DIN port is used (regulated with an 7805).
 
-## What's needed
+## What's needed (breadboard DIY, see PCB silkscreen otherwise)
 - Arduino Nano (Atmel ATmega328P)
 - yellow and green LED
 - 10v 47µF capacitor
