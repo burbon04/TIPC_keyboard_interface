@@ -13,7 +13,7 @@ Version history
 - 1.0x - initial working version
 - 2.00 - enhanced Alt-Gr keys support, backslash bugfix, DS1302 RTC support
 - 2.01 - bugfix tilde key on US keyboard
-- 3.00 - HW UART support on (needs PCB)
+- 3.00 - HW UART support (needs PCB)
 
 ## PCB
 ![PCB](/docs/PCB_105.jpg)
