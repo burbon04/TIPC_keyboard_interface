@@ -16,10 +16,12 @@
 //                             improved mode byte consistency
 // Sep 2026            - v2.01 Maximilian Decker burbob04 <at> gmx.de
 //                             bugfix tilde (~) on US keyboard
+// Oct 2026            - v3.0, Maximilian Decker burbon04 <at> gmx.de
+//                             support for HW-based UART mode
 //
 //
 // Limitations:
-// - all timings are done in software on a single MCU, so if typing too fast USB/PS2 signals get skipped
+// - software-UART mode is limited in terms of timing, it may skip/garble keystrokes if typing too fast
 // - intentionally not all keys are emulated as modern keyboards are quite different to original TIPC keyboards
 // - I did not implement CAPS LOCK, the most annyoing key ever ;)
 // - PS/2 protocol keyboard required, USB keyboard supported as long it supports PS/2 mode
@@ -29,11 +31,11 @@
 //
 
 ////////////////
-// Version info
+// Version info 
 ////////////////
-const uint8_t myversion1 = 2;  // version 2.00
+const uint8_t myversion1 = 3;  // 3.0.0
 const uint8_t myversion2 = 0;  
-const uint8_t myversion3 = 1; 
+const uint8_t myversion3 = 0; 
 
 ///////////////////
 // PIN assignments
@@ -46,8 +48,22 @@ const int ledyellow =  5;  // command receive activity
 const int rtcclk    =  6;  // RTC clock signal
 const int rtcdat    =  7;  // RTC data signal
 const int kbddata   =  8;  // USB D- line or PS/2 data
-const int tipctx    =  9;  // our TX connects to TIPC RX
+const int tipctx    =  9;  // SW UART TX; HW UART uses Nano D1/TX
 const int rtcsel    = 12;  // RTC select (sometimes labeled rst) signal
+
+///////////////////////////////
+// TIPC transmit mode
+///////////////////////////////
+
+#define TIPC_UART_SW 0
+#define TIPC_UART_HW 1
+#define TIPC_HW_BAUD 2400UL
+
+// we start in SW mode as it uses TIPC's expected 2440 baud
+const uint8_t tipc_uart_default_mode = TIPC_UART_SW;
+
+// Runtime copy of the selected mode.
+uint8_t tipc_uart_mode;
 
 
 ////////////////
@@ -194,6 +210,7 @@ const byte numbers[10] = {
   18,9,10,11,12,13,14,15,16,17
 };
 
+
 //////////////////////////////
 /// 1302-based Real Time Clock
 //////////////////////////////
@@ -260,14 +277,11 @@ void xmitrtc() {                     // transmit RTC date/time to TIPC
   rtcbuffer[6]=rtcchecksum();
   tipc_send(11);                     // first, send init marker
   delay(5);
-  Serial.println();
-  Serial.print("Sending encoded RTC: ");
   for (sendloop=0; sendloop<56; sendloop++) {   // send bitstream encoded as keys 0 and 1
     tipc_send (9+ ((rtcbuffer[sendloop/8] & (1 << (sendloop & 7)))>0));  
     delay(15);
   }
   tipc_send(11);                     // last, send another marker to terminate the sequence
-  Serial.println();  
 }
 
 void GetDateTime() {                 // read date/time from DS1302
@@ -298,35 +312,11 @@ void SetDateTime() {                 // set DS1392 to date/time values
     delayMicroseconds(5);                           // EOL
 }
 
-void PrintDateTime() {               // output to console 
-    if (rtcbuffer[2]<10) Serial.print("0");
-    Serial.print(rtcbuffer[2],DEC);
-    Serial.print(":");
-    if (rtcbuffer[1]<10) Serial.print("0");
-    Serial.print(rtcbuffer[1],DEC);
-    Serial.print(":");
-    if (rtcbuffer[0]<10) Serial.print("0");
-    Serial.print(rtcbuffer[0],DEC);          
-    Serial.print(" ");
-    if (rtcbuffer[3]<10) Serial.print("0");
-    Serial.print(rtcbuffer[3],DEC);
-    Serial.print("/");
-    if (rtcbuffer[4]<10) Serial.print("0");
-    Serial.print(rtcbuffer[4],DEC);
-    Serial.print("/");          
-    if (rtcbuffer[5]>=80) {    // 19xx  (1980-1999)
-       Serial.print("19");   
-    } else {
-       Serial.print("20");     // 20xx  (2000-2079)
-    }
-    if (rtcbuffer[5]<10) Serial.print("0");
-    Serial.print(rtcbuffer[5],DEC);
-}
-
 ////////////////////////////////////////////////////////////////////
 // keyboard related stuff and USB/PS2 interface 
 // buffer and signal logic heavily borrowed from PS2keyboard library
 ////////////////////////////////////////////////////////////////////
+
 
 static inline uint8_t get_scan_code(void)    
 {
@@ -414,6 +404,49 @@ unsigned char parity(unsigned char checkno)
   return (ones & 1);
 }
 
+void tipc_hw_uart_init()
+{
+  // HW only supports 2400 baud TIPC is 2440 baud.
+  // Should be close enough (error ~0.08%)
+  const uint16_t ubrr =
+      (uint16_t)(((F_CPU + (8UL * TIPC_HW_BAUD)) /
+                  (16UL * TIPC_HW_BAUD)) - 1UL);
+
+  UCSR0A = 0;
+  UBRR0H = (uint8_t)(ubrr >> 8);
+  UBRR0L = (uint8_t)(ubrr & 0xff);
+
+  // TX only. RX remains unchanged on D3.
+  UCSR0B = _BV(TXEN0);
+
+  // Asynchronous, even parity, 1 stop bit, 8 data bits = 8E1.
+  UCSR0C = _BV(UPM01) | _BV(UCSZ01) | _BV(UCSZ00);
+}
+
+void tipc_sw_uart_init()
+{
+  pinMode(tipctx, OUTPUT);
+  digitalWrite(tipctx, LOW);
+}
+
+
+void tipc_uart_mode_set()
+{
+  // allow any pending transmit to finish
+  delay(250);
+  if (tipc_uart_mode == TIPC_UART_HW)
+  {
+    pinMode(tipctx, OUTPUT);
+    digitalWrite(tipctx, LOW);
+    tipc_hw_uart_init();
+  }
+  else
+  {
+    tipc_sw_uart_init();
+  }
+}
+
+
 // our interrupt handler that gets triggered on PIN HIGH
 void tipcrx_interrupt(void)
 {
@@ -449,15 +482,10 @@ void tipcrx_interrupt(void)
      uint8_t next = (receive_buffer_tail + 1) % _SS_MAX_RX_BUFF;
      if (next != receive_buffer_head)
      {
-       rpar=parity(d);
-       // if parity error -> send debug log to console (if connected)
-       if (rpar != p)
-            {
-              Serial.println("TIPC RX parity error");
-            } else {       
-       receive_buffer[receive_buffer_tail] = d;
-       receive_buffer_tail = next;
-            }
+       if (rpar == p) {
+          receive_buffer[receive_buffer_tail] = d;
+          receive_buffer_tail = next;
+       }
      }
       
      // wait for the stop bit to pass 
@@ -490,6 +518,15 @@ int tipc_avail()
 // emulate the keyboard (i.e. send keyboard codes using inverted UART to TIPC)
 void tipc_send(uint8_t b)
 {
+  if (tipc_uart_mode == TIPC_UART_HW)
+  {    
+    while (!(UCSR0A & _BV(UDRE0))) {
+      ;
+    }
+    UDR0 = b;
+    return;
+  }
+
   uint8_t oldSREG = SREG;
   uint8_t bpar;
   
@@ -551,7 +588,6 @@ void proc_keytranslation() {
         switch (keyin) {
           case 0xaa:              // obviously USB keyboard, try switching to PS2 mode
           {
-            Serial.println("Reset keyboard / switch USB to PS2 mode");   
             detachInterrupt(digitalPinToInterrupt(kbdirq));
             kbd_reset_init();            
             attachInterrupt(digitalPinToInterrupt(kbdirq), kbdin_interrupt, FALLING);                
@@ -670,7 +706,6 @@ void proc_keytranslation() {
       }
       if (sendkey) {          // do we have something to send to TIPC?   
         digitalWrite(ledgreen,HIGH);
-        Serial.print("Send to TIPC: ");              
         if (keyaltgr)
         // some special Alt-Gr translations for DE QWERTZ keyboard
         // necessary as keys are labeled differently on modern keyboards
@@ -730,12 +765,9 @@ void proc_keytranslation() {
         }
         if (modebyteprev != modebyte)
         {
-          Serial.print(modebyte, BIN);
-          Serial.print(" ");
           tipc_send(modebyte);
           modebyteprev=modebyte;
         }        
-        Serial.println(sendkey, DEC);
         tipc_send(sendkey);      
         if (sendkey == 100)   // reset all Break/Ctrl-Break/Shift-Break quirks
         {        
@@ -765,7 +797,6 @@ void proc_cmdreceived() {
       tipcchar = tipc_read();            
       if (rtccmd) {         // if we are currently receiving date/time from TIPC        
         lapcount=0;
-        Serial.print(".");        
         switch (tipcchar)
         {
           case 0x61:
@@ -780,39 +811,20 @@ void proc_cmdreceived() {
             rtccmd++;            
             break;
           }    
-          default:
-          {
-            Serial.print("x");
-            Serial.print(tipcchar, HEX);
-          }
         }                
         if (rtccmd>56) {    // we expect 56 bits, so sequence done already   
           rtccmd=0;        
           rtcbuffer[7]=rtcchecksum();    // put checksum in array[7]               
           if (rtcbuffer[6] == rtcbuffer[7]) {        
-            Serial.println();
-            Serial.print("RTC to be set to (hour:min:sec dd/mm/yyyy): ");
-            PrintDateTime();        
             SetDateTime(); 
-            Serial.println();
-            Serial.print("our RTC now says: ");
             GetDateTime();
-            PrintDateTime();        
-          } else {
-            Serial.print("data checksum error, got ");
-            Serial.print(rtcbuffer[6]);
-            Serial.print(" expexted: ");
-            Serial.println(rtcbuffer[7]);
           }
         }                  
       } else {                // we received a new command
-        Serial.print("TIPC sent: ");
-        Serial.println(tipcchar, DEC);
         switch (tipcchar) 
         {
           case 0x00: 
           {
-            Serial.println("self-test requested");
             tipc_send(112);                          // 0x70 = we are OK, thanks for asking
             modebyte=0b1111000;                      // reset to default mode
             modebyteprev=0;
@@ -820,17 +832,13 @@ void proc_cmdreceived() {
           }
           case 0x55: 
           {
-            Serial.println("wiggle requested");      // we wiggle with hardware loopback, so just catch
             modebyte=0b1111000;
-            modebyteprev=0;                          // but send mode byte to properly initialise DSR state
+            modebyteprev=0;                          // send mode byte to properly initialise DSR state
             break;
           }
-          case 0x60:
+          case 0x60:                                 // command code 0x60 = receive RTC data from TIPC
           {
-            Serial.println("TIPC-to-RTC request");   // let's use command code 0x60 to program the RTC (tipc2rtc)
-            Serial.println("our current time:");
             GetDateTime();
-            PrintDateTime();
             rtccmd++;                                // receive bitwise, 0x61=0, 0x62=1
             lapcount=0;                              // reset timeout counter
             rtcbuffer[7]=0;                          // initialize checksum      
@@ -839,38 +847,42 @@ void proc_cmdreceived() {
           case 0x61:                                 // receiving date/time bitstream...
           case 0x62:
           {
-            if (!rtccmd)
-            {
-              Serial.println("unexpectedly received date/time stream!");
-            }
             break;                            
           }
-          case 0x63:
+          case 0x63:                                 // command code 0x63 = send RTC to TIPC
           {
-            Serial.print("RTC-to-TIPC request, our date: ");   // let's use command code 0x63 to semd time to TIPC (rtc2tipc)            
             GetDateTime();            
-            PrintDateTime();
             xmitrtc();            
             break;          
           }
-          case 0x64:
+          case 0x64:                                 // let's use command code 0x64 to semd our version number, 4 chars
           {
-            Serial.println("show version request");      // let's use command code 0x64 to semd our version number, 4 chars
-            cli();                                       // do not disturb
-            tipc_send(numbers[myversion1]);              // major version
-            Serial.print(numbers[myversion1]);            
-            tipc_send(91);                               // a dot
-            tipc_send(numbers[myversion2]);              // .x
-            Serial.print(numbers[myversion2]);            
-            tipc_send(numbers[myversion3]);              // .0x
-            Serial.print(numbers[myversion3]);            
-            SREG = oldSREG;
+            if (tipc_uart_mode == TIPC_UART_SW)
+              cli();                                 // do not disturb software UART timing
+            tipc_send(numbers[myversion1]);          // major version
+            tipc_send(91);                           // a dot
+            tipc_send(numbers[myversion2]);          // .x
+            tipc_send(numbers[myversion3]);          // .0x
+            if (tipc_uart_mode == TIPC_UART_SW)
+              SREG = oldSREG;
             break;          
-          }            
-          default: 
+          }           
+          case 0x65:                                 // command code 0x65 = switch to SW transmit mode
           {
-            Serial.print("unknown command received: ");  // huh?
-            Serial.println(tipcchar, DEC);
+            tipc_uart_mode = TIPC_UART_SW;  
+            tipc_uart_mode_set();                      
+            break;          
+          }
+          case 0x66:                                 // command code 0x66 = switch to HW transmit mode
+          {
+            tipc_uart_mode = TIPC_UART_HW;  
+            tipc_uart_mode_set();                      
+            break;          
+          }
+          case 0x67:                                 // command code 0x67 = show current transmit mode
+          {
+            tipc_send(numbers[tipc_uart_mode]);      // 0=SW mode, 1=HW mode     
+            break;          
           }
         }           
       }      
@@ -883,12 +895,6 @@ void proc_cmdreceived() {
 
 void setup() {
 
-  // the debug console (optional)
-  Serial.begin(115200);
-  while (!Serial) {
-    ; 
-  }
-   
   // the LEDs (optional)
   pinMode(ledgreen, OUTPUT);
   digitalWrite(ledgreen,HIGH);
@@ -910,7 +916,8 @@ void setup() {
 
   // timings based on SoftwareSerial for gcc 4.8, adjusted to TIPC 2440/305 baud rx/tx
   tx_bit_delay = (F_CPU / 2440) / 4;
-  rx_bit_delay = (F_CPU / 305) / 4; 
+  // TIPC RX remains software-timed 305 baud in both modes
+  rx_bit_delay = (F_CPU / 305) / 4;
   tx_delay = subtract_cap(tx_bit_delay, 15 / 4);
   rx_delay_centering = subtract_cap(rx_bit_delay / 2, (4 + 4 + 75 + 17 - 23) / 4);
   rx_delay_intrabit = subtract_cap(rx_bit_delay, 23 / 4);
@@ -919,8 +926,10 @@ void setup() {
   // the TIPC RX/TX connector (loopback signal is handled in hardware (wire))
   pinMode(tipcrx,INPUT);
   digitalWrite(tipcrx,LOW);
-  pinMode(tipctx,OUTPUT);
-  digitalWrite(tipctx,LOW);
+
+  // start in default transmit mode
+  tipc_uart_mode = tipc_uart_default_mode;  
+  tipc_uart_mode_set();
   // enable TIPC command receiving interrupt, inverted UART triggers on LOW->HIGH
   attachInterrupt(digitalPinToInterrupt(tipcrx), tipcrx_interrupt, RISING);
 
@@ -937,9 +946,6 @@ void setup() {
   digitalWrite(ledgreen,LOW);
   digitalWrite(ledyellow,LOW);
   
-  // send OK to debug interface
-  Serial.println("Init done"); 
-
 }
 
 //////////////// 
@@ -951,19 +957,11 @@ void loop()
              
     keyin = get_scan_code();    // get the raw scan code, prepare for a byte-wise marble run
     if (keyin) {                // if we got something, enter the magic state machine
-      /* Serial.print("   got scan code: 0x");  // debug output
-      Serial.print(keyin, HEX);
-      Serial.print(", ");
-      Serial.println(keyin,DEC);  */
       proc_keytranslation();
     }
 
     // handle multi-char command timeout scenario(s)  
     if (rtccmd && (lapcount > 32000) ) {      // give up waiting...
-        Serial.print("declare date/time receive timeout at bit no. ");
-        Serial.print(rtccmd, DEC);
-        Serial.print(" , loop counter ");
-        Serial.println(lapcount, DEC);
         rtccmd=0;
         lapcount=0;
     }

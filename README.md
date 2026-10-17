@@ -12,6 +12,8 @@ As always - **no warranty of any kind, use completely at your own risk**!
 Version history
 - 1.0x - initial working version
 - 2.00 - enhanced Alt-Gr keys support, backslash bugfix, DS1302 RTC support
+- 2.01 - bugfix tilde key on US keyboard
+- 3.00 - HW UART support on (needs PCB)
 
 ## Prototype
 ![wiring diagram](/docs/prototype.png)
@@ -80,6 +82,21 @@ and, most importantly, set the TIPC's system time, e.g. within autoexec.bat:
     Setting system time to 27-02-2026 19:44:53
 
 
+## HW UART mode
+
+The board starts up in SW UART mode to ensure maximum compatibility. Starting with version 3.00 of the firmware, it can also be switched to HW UART mode, although this requires additional hardware (a PCB). In HW UART mode, the baud rate is 2400 instead of 2440. However, the difference appears to be small enough for the board to work with the TIPC interface. The main advantage of HW UART mode is that keyboard timing issues are eliminated. You can use a USB or PS/2 keyboard just like a native keyboard and type as fast as you like.
+
+    A> tipc-kbd setswtx
+    Switching keyboard adapter to 2440 baud SW UART mode... done
+
+    A> tipc-kbd sethwtx
+    Switching keyboard adapter to 2400 baud HW UART mode... done
+
+If HW UART mode is incompatible with your setup, simply power-cycle your TIPC to revert to SW UART mode.
+
+
+
 ## PCBs / KiCad files
 
-none yet, but I think I'll design a PCB in the near future.. maybe ;)
+Gerber and drill files in PCB directory
+
