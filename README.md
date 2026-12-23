@@ -14,6 +14,7 @@ Version history
 - 2.00 - enhanced Alt-Gr keys support, backslash bugfix, DS1302 RTC support
 - 2.01 - bugfix tilde key on US keyboard
 - 3.00 - HW UART support (needs PCB)
+- 3.10 - bugfix shift-pause sequence, added shift-arrow support
 
 ## PCB
 ![PCB](/docs/PCB_105.jpg)
