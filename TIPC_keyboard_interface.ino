@@ -18,7 +18,9 @@
 //                             bugfix tilde (~) on US keyboard
 // Oct 2026            - v3.0, Maximilian Decker burbon04 <at> gmx.de
 //                             support for HW-based UART mode
-//
+// Dec 2026            - v3.1  Maximilian Decker burbon04 <at> gmx.de
+//                             bugfix Shift-Break sticking shift 
+//                             shift-arrow support (didn't work before)
 //
 // Limitations:
 // - software-UART mode is limited in terms of timing, it may skip/garble keystrokes if typing too fast
@@ -33,8 +35,8 @@
 ////////////////
 // Version info 
 ////////////////
-const uint8_t myversion1 = 3;  // 3.0.0
-const uint8_t myversion2 = 0;  
+const uint8_t myversion1 = 3;  // 3.1.0
+const uint8_t myversion2 = 1;  
 const uint8_t myversion3 = 0; 
 
 ///////////////////
@@ -168,7 +170,7 @@ const byte extcodes[256] = {
 // 0-9
 0,0,0,0,0,0,0,8,0,0,
 // 10-19
-0,0,0,0,0,0,0,0,90,0,
+0,0,0,0,0,0,0,0,0,0,    
 // 20-29
 0,0,0,0,0,0,0,0,0,0,
 // 30-39
@@ -190,7 +192,7 @@ const byte extcodes[256] = {
 // 110-119
 0,0,47,48,96,0,46,64,0,0,
 // 120-129
-0,0,0,0,0,0,0,0,0,0,
+0,0,0,0,90,0,0,0,0,0,   
 // 130-139
 0,0,0,0,0,0,0,0,0,0,
 // 140-149
@@ -569,13 +571,15 @@ void tipc_send(uint8_t b)
 
 // translate PS2 scan codes to something the TIPC can work with
 void proc_keytranslation() {
+      const uint8_t modeBeforeKey = modebyte;
+      const bool was_extended = keyext;
   
       if (keypause>0)           // did we see the pause key prefix earlier?
       {
          if (keyin==brkcode[keypause]) // use index to deal with that special case
          {
             keypause++;         // hit, so set index to next
-            if (keypause == 7)  // we got a full Break key sequence
+            if (keypause == sizeof(brkcode))  // we got a full Break key sequence
             {
               sendkey=100;      // code to be sent
             }
@@ -586,7 +590,7 @@ void proc_keytranslation() {
       } else
       {
         switch (keyin) {
-          case 0xaa:              // obviously USB keyboard, try switching to PS2 mode
+          case 0xaa:            // obviously USB keyboard, try switching to PS2 mode
           {
             detachInterrupt(digitalPinToInterrupt(kbdirq));
             kbd_reset_init();            
@@ -621,6 +625,7 @@ void proc_keytranslation() {
                 case 0x12:      // left shift
                 case 0x59:      // right shift
                 {
+                  if (was_extended) break;  // E0 F0 12/59 is "fake shift" release
                   modebyteprev=modebyte;
                   bitClear(modebyte,kbdshift);
                   break;
@@ -774,8 +779,7 @@ void proc_keytranslation() {
           modebyteprev=0;     // force mode byte again next time
           keyext=false;           
           keypause=false;
-          bitClear(modebyte,kbdshift);
-          bitClear(modebyte,kbdctrl);
+          modebyte=modeBeforeKey;  // undo only synthetic Ctrl
         }
         if (fakekey)         // if we needed to fake, cleap up now
         {          
