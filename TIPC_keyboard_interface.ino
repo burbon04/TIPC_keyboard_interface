@@ -21,13 +21,15 @@
 // Dec 2026            - v3.1  Maximilian Decker burbon04 <at> gmx.de
 //                             bugfix Shift-Break sticking shift 
 //                             shift-arrow support (didn't work before)
+// Dec 2026            - v3.2  Maximilian Decker burbon04 <at> gmx.de
+//                             Caps Lock support with LED
+//                             improve initializiation of pristine DS1302 modules
 //
 // Limitations:
 // - software-UART mode is limited in terms of timing, it may skip/garble keystrokes if typing too fast
 // - intentionally not all keys are emulated as modern keyboards are quite different to original TIPC keyboards
-// - I did not implement CAPS LOCK, the most annyoing key ever ;)
 // - PS/2 protocol keyboard required, USB keyboard supported as long it supports PS/2 mode
-// - NO keyboard LED support yet
+// - No Num Lock and No Scroll Lock LED support
 //
 // -- NO WARRANTY DISCLAIMER - THIS SOFTWARE IS PROVIDED AS IS, USE AT YOUR OWN RISK --
 //
@@ -35,8 +37,8 @@
 ////////////////
 // Version info 
 ////////////////
-const uint8_t myversion1 = 3;  // 3.1.0
-const uint8_t myversion2 = 1;  
+const uint8_t myversion1 = 3;  // 3.2.0
+const uint8_t myversion2 = 2;  
 const uint8_t myversion3 = 0; 
 
 ///////////////////
@@ -66,6 +68,8 @@ const uint8_t tipc_uart_default_mode = TIPC_UART_SW;
 
 // Runtime copy of the selected mode.
 uint8_t tipc_uart_mode;
+// Caps Lock "feature" enabled
+static bool capslock_feature = true;
 
 
 ////////////////
@@ -76,7 +80,7 @@ static uint8_t  rtccmd=0;           // RTC value index (we receive data/time byt
 static uint16_t lapcount=0;         // loop counter to deal with date/time timeout
 static uint8_t  rtcget=0xBF;        // DS1302 get
 static uint8_t  rtcset=0xBE;        // DS1302 set
-static uint8_t  rtcunused=0;        // spare value
+static uint8_t  rtcunused=1;        // spare value (supported values: 1-7)
 static uint8_t  rtcbuffer[10] = {   // TIPC send command buffer (holding data to unmarshall date/time)
   2,   // second
   4,   // minute
@@ -93,6 +97,8 @@ const uint8_t  kbdctrl  = 0;
 const uint8_t  kbdalt   = 1;
 const uint8_t  kbdshift = 2;
 const uint8_t  kbdcaps   = 7;
+static bool    keycaps=false;
+static bool    kbdled=true;
 static bool    keystop=false;
 static bool    keyext=false;
 static bool    keyaltgr=false;
@@ -101,9 +107,15 @@ static uint8_t keypause=0;
 static uint8_t modebyte=0b1111000;
 static uint8_t modebyteprev=0;   // always initialize first
 static uint8_t sendkey;
-
 static char    tipcchar;
 static uint8_t keyin;
+
+static volatile uint8_t bitcount=0;
+static volatile uint8_t incoming=0;
+static volatile uint8_t txstep=0;
+static volatile uint8_t kbdreply=0;
+static volatile uint16_t kbdframe;
+static volatile uint32_t prev_ms=0;
 
 static volatile uint8_t kbdbuffer[SCANCODEBUFFER];
 static volatile uint8_t kbdhead, kbdtail;
@@ -300,7 +312,11 @@ void GetDateTime() {                 // read date/time from DS1302
     delayMicroseconds(5);                            
 }
 
-void SetDateTime() {                 // set DS1392 to date/time values
+void SetDateTime() {                      // set DS1392 to date/time values
+    prepareRTC(0x8E);                     // clear WP 
+    writeRTC(0x00);
+    digitalWrite(rtcsel, LOW);
+    delayMicroseconds(5);
     prepareRTC(rtcset);
     writeRTC(uint8ToBcd(rtcbuffer[0]));   // seconds
     writeRTC(uint8ToBcd(rtcbuffer[1]));   // minutes
@@ -333,32 +349,57 @@ static inline uint8_t get_scan_code(void)
   return c;
 }
 
-void kbdin_interrupt(void)  
+// PS/2 send to keyboard
+static inline void kbd_out(uint8_t pin, bool release)
 {
-  static uint8_t bitcount=0;
-  static uint8_t incoming=0;
-  static uint32_t prev_ms=0;
-  static uint32_t now_ms;
-  static uint8_t n, val;
+  if (release) pinMode(pin, INPUT_PULLUP);
+  else {
+    digitalWrite(pin, LOW);
+    pinMode(pin, OUTPUT);
+  }
+}
 
-  val = digitalRead(kbddata);    
-  now_ms = millis();
-  if (now_ms - prev_ms > 250) {
-    bitcount = 0;
-    incoming = 0;
+
+
+void kbdin_interrupt(void)
+{
+  // Falling edges: keyboard samples our data on the following rising edge.
+  if (txstep) {
+    if (txstep == 12) return;             // our own clock inhibit
+    if (txstep <= 9) {
+      kbd_out(kbddata, kbdframe & 1);
+      kbdframe >>= 1;
+    } else if (txstep == 10) {
+      kbd_out(kbddata, true);            // stop
+    } else {
+      if (digitalRead(kbddata)) kbdreply=0xff; // missing wire ACK
+      txstep=0;
+      return;
+    }
+    txstep++;
+    return;
   }
-  prev_ms = now_ms;
-  n = bitcount - 1;
-  if (n <= 7) {
-    incoming |= (val << n);
+
+  uint8_t val=digitalRead(kbddata);
+  uint32_t now_ms=millis();
+  if (now_ms - prev_ms > 5) {
+    bitcount=0;
+    incoming=0;
   }
-  bitcount++;
-  if (bitcount == 11) {
-    uint8_t i = kbdhead + 1;
-    if (i >= SCANCODEBUFFER) i = 0;
-    if (i != kbdtail) {
-      kbdbuffer[i] = incoming;
-      kbdhead = i;
+  prev_ms=now_ms;
+  if (!bitcount && val) return;           // wait for low start bit
+  uint8_t n=bitcount-1;
+  if (n <= 7) incoming |= (val << n);
+  if (++bitcount == 11) {
+    if (incoming == 0xfa || incoming == 0xfe) {
+      kbdreply=incoming;                  // never pass replies to translation
+    } else {
+      uint8_t i=kbdhead+1;
+      if (i >= SCANCODEBUFFER) i=0;
+      if (i != kbdtail) {
+        kbdbuffer[i]=incoming;
+        kbdhead=i;
+      }
     }
     bitcount = 0;
     incoming = 0;
@@ -404,6 +445,52 @@ unsigned char parity(unsigned char checkno)
     checkno &= (checkno-1); 
   }
   return (ones & 1);
+}
+
+// Called only from loop(), with interrupts enabled.
+static bool kbd_send_ack(uint8_t value)
+{
+  for (uint8_t attempt=0; attempt<3; ++attempt) {
+    uint32_t start=millis();
+    for (;;) {
+      if (millis()-start >= 10) return false;
+      uint8_t saved=SREG;
+      cli();
+      if (bitcount && millis()-prev_ms > 5) bitcount=incoming=0;
+      if (!bitcount && digitalRead(kbdirq) && digitalRead(kbddata)) {
+        txstep=12;
+        kbd_out(kbdirq,false);
+        SREG=saved;
+        break;
+      }
+      SREG=saved;
+    }
+    delayMicroseconds(150);
+    kbdframe=value | (parity(value) ? 0 : 0x100); // PS/2 odd parity
+    kbdreply=0;
+    kbd_out(kbddata,false);
+    txstep=1;
+    kbd_out(kbdirq,true);
+    start=millis();
+    while (!kbdreply && millis()-start < 40) { }
+    if (kbdreply == 0xfa) return true;
+    if (kbdreply != 0xfe) {
+      uint8_t saved=SREG;
+      cli();
+      txstep=bitcount=incoming=0;
+      kbd_out(kbddata,true);
+      SREG=saved;
+      return false;
+    }
+  }
+  return false;
+}
+
+static void kbd_update_leds()
+{
+  // ED sets all three LEDs. Num and Scroll remain off.
+  if (kbd_send_ack(0xed))
+    kbd_send_ack((modebyte & (1 << kbdcaps)) ? 0x04 : 0x00);
 }
 
 void tipc_hw_uart_init()
@@ -592,6 +679,8 @@ void proc_keytranslation() {
         switch (keyin) {
           case 0xaa:            // obviously USB keyboard, try switching to PS2 mode
           {
+            keycaps=false;
+            kbdled=true;
             detachInterrupt(digitalPinToInterrupt(kbdirq));
             kbd_reset_init();            
             attachInterrupt(digitalPinToInterrupt(kbdirq), kbdin_interrupt, FALLING);                
@@ -622,6 +711,9 @@ void proc_keytranslation() {
               keypause=false;
               switch (keyin)    // check for released mode byte keys first
               {
+                case 0x58:      // Caps Lock release
+                  if (!was_extended) keycaps=false;
+                  break;
                 case 0x12:      // left shift
                 case 0x59:      // right shift
                 {
@@ -680,6 +772,13 @@ void proc_keytranslation() {
             {
               switch (keyin)   // again, check for mode keys first   
               {
+                case 0x58:     // Caps Lock, ignore typematic repeats
+                  if (!keycaps && capslock_feature) {
+                    keycaps=true;
+                    modebyte ^= (1 << kbdcaps);
+                    kbdled=true;
+                  }
+                  break;
                 case 0x12:     // left shift
                 case 0x59:     // right shift
                 {
@@ -830,12 +929,14 @@ void proc_cmdreceived() {
           case 0x00: 
           {
             tipc_send(112);                          // 0x70 = we are OK, thanks for asking
+            kbdled=true;
             modebyte=0b1111000;                      // reset to default mode
             modebyteprev=0;
             break;
           }
           case 0x55: 
           {
+            kbdled=true;
             modebyte=0b1111000;
             modebyteprev=0;                          // send mode byte to properly initialise DSR state
             break;
@@ -888,6 +989,17 @@ void proc_cmdreceived() {
             tipc_send(numbers[tipc_uart_mode]);      // 0=SW mode, 1=HW mode     
             break;          
           }
+          case 0x68:                                 // command code 0x68 = enable Caps Lock feature
+          {
+            capslock_feature=true;      
+            break;          
+          }
+          case 0x69:                                 // command code 0x69 = disable Caps Lock feature
+          {
+            capslock_feature=false;      
+            break;          
+          }
+          
         }           
       }      
       digitalWrite(ledyellow,LOW);   
@@ -974,6 +1086,12 @@ void loop()
       proc_cmdreceived();
     }
     
+    if (kbdled && !rtccmd && !tipc_avail() &&
+        kbdhead == kbdtail && !keystop && !keyext && !keypause) {
+      kbdled=false;
+      kbd_update_leds();
+    }
+
     lapcount++;  // just increase, it's allowed to overflow - we don't care
       
 }
