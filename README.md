@@ -15,6 +15,7 @@ Version history
 - 2.01 - bugfix tilde key on US keyboard
 - 3.00 - HW UART support (needs PCB)
 - 3.10 - bugfix shift-pause sequence, added shift-arrow support
+- 3.20 - Caps Lock support (with keyboard LED)
 
 ## PCB
 ![PCB](/docs/PCB_105.jpg)
@@ -102,6 +103,16 @@ The board starts up in SW UART mode to ensure maximum compatibility. Starting wi
 
 If HW UART mode is incompatible with your setup, simply power-cycle your TIPC to revert to SW UART mode.
 
+## Caps Lock support
+
+Caps Lock can be disabled with TIPC-KBD.EXE
+
+
+    A> tipc-kbd capsoff
+    Disable Caps Lock support... done
+
+    A> tipc-kbd capson
+    Enable Caps Lock support... done
 
 
 ## PCBs / KiCad files
